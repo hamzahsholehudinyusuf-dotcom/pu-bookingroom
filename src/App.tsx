@@ -1,19 +1,14 @@
-import { FormEvent, ReactNode, useEffect, useMemo, useState } from "react";
+import { isConfigured, supabase, viaProxy } from "./supabase";
+import { rooms, type Category, type Room } from "./rooms";
+import { FormEvent, Fragment, ReactNode, useCallback, useEffect, useMemo, useState } from "react";
 
-type Category = "Building A" | "Building B" | "Theater" | "Auditorium";
-type Screen = "home" | "detail" | "form" | "bookings" | "notifications" | "profile";
-type Room = {
-  id: string;
-  name: string;
-  category: Category;
-  floor: string;
-  capacity: number;
-  facilities: string[];
-  maintenance?: boolean;
-  presetBooked?: boolean;
-};
+type Screen = "home" | "detail" | "form" | "bookings" | "schedule" | "notifications" | "profile";
 type Booking = {
-  id: number;
+  id: string;
+  mine?: boolean;
+  status?: BookingStatus;
+  confirmDeadline?: number;
+  startTs?: number;
   roomId: string;
   name: string;
   purpose: string;
@@ -49,78 +44,64 @@ const Icon = ({ name, size = 20 }: { name: string; size?: number }) => {
 const categoryLabels: Record<Category, string> = {
   "Building A": "Gedung A",
   "Building B": "Gedung B",
-  Theater: "Teater",
-  Auditorium: "Auditorium",
 };
 
-const rooms: Room[] = [
-  ...[1, 2, 3, 4].flatMap((floor) =>
-    Array.from({ length: 12 }, (_, index) => {
-      const number = floor * 100 + index;
-      return {
-        id: `B-${number}`,
-        name: `B-${number}`,
-        category: "Building B" as Category,
-        floor: `Lantai ${floor}`,
-        capacity: index % 3 === 0 ? 40 : index % 3 === 1 ? 32 : 24,
-        facilities: ["Smart TV", "Wi-Fi", "Whiteboard", "AC"],
-        presetBooked: ["B-103", "B-208", "B-304", "B-410"].includes(`B-${number}`),
-        maintenance: ["B-111", "B-307"].includes(`B-${number}`),
-      };
-    }),
-  ),
-  ...Array.from({ length: 12 }, (_, index) => {
-    const number = 410 + index;
-    return {
-      id: `A-${number}`,
-      name: `A-${number}`,
-      category: "Building A" as Category,
-      floor: "Lantai 4",
-      capacity: index < 4 ? 50 : 36,
-      facilities: ["Projector", "Wi-Fi", "Whiteboard", "AC"],
-      presetBooked: ["A-412", "A-418"].includes(`A-${number}`),
-    };
-  }),
-  ...[1, 2, 3].map((number) => ({
-    id: `Theater ${number}`,
-    name: `Theater ${number}`,
-    category: "Theater" as Category,
-    floor: "Lantai Dasar",
-    capacity: 120 + number * 20,
-    facilities: ["Stage", "Sound System", "Projector", "AC"],
-    presetBooked: number === 2,
-  })),
-  ...["Left", "Right"].map((side) => ({
-    id: `Auditorium ${side}`,
-    name: `Auditorium ${side}`,
-    category: "Auditorium" as Category,
-    floor: "Lantai Dasar",
-    capacity: 250,
-    facilities: ["Main Stage", "Sound System", "LED Screen", "AC"],
-    presetBooked: side === "Right",
-  })),
-];
-
-const timeSlots = Array.from({ length: 11 }, (_, index) => {
-  const hour = index + 8;
+const timeSlots = Array.from({ length: 14 }, (_, index) => {
+  const hour = index + 7;
   return `${String(hour).padStart(2, "0")}:00`;
 });
 
-const toLocalISO = (d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
-const today = toLocalISO(new Date());
-const presetSlots = ["09:00", "10:00", "13:00", "14:00"];
-const bookedSlotsFor = (room: Room, date: string, bookings: Booking[]) => {
-  const set = new Set<string>(room.presetBooked && date === today ? presetSlots : []);
-  bookings.filter((b) => b.roomId === room.id && b.date === date).forEach((b) => timeSlots.filter((t) => t >= b.start && t < b.end).forEach((t) => set.add(t)));
+type BookingStatus = "pending" | "confirmed" | "checked_in" | "expired";
+const CHECKIN_BEFORE = 60_000;
+const CHECKIN_GRACE = 600_000;
+const isLive = (b: Booking, now = Date.now()) => b.status === "checked_in" || (b.status === "pending" && now <= (b.confirmDeadline ?? 0)) || (b.status === "confirmed" && now <= (b.startTs ?? 0) + CHECKIN_GRACE);
+type ClassRow = { room_id: string; weekday: number; start_min: number; end_min: number; course: string | null };
+let classRows: ClassRow[] = [];
+const isoDow = (date: string) => { const d = new Date(`${date}T00:00:00`).getDay(); return d === 0 ? 7 : d; };
+const classSlotsFor = (room: Room, date: string) => {
+  const set = new Set<string>();
+  const dow = isoDow(date);
+  classRows.filter((c) => c.room_id === room.id && c.weekday === dow).forEach((c) => timeSlots.forEach((t) => { const h = Number(t.slice(0, 2)) * 60; if (c.start_min < h + 60 && c.end_min > h) set.add(t); }));
   return set;
 };
-const loadJSON = <T,>(key: string, fallback: T): T => { try { const v = localStorage.getItem(key); return v ? (JSON.parse(v) as T) : fallback; } catch { return fallback; } };
+const classAt = (room: Room, date: string, slot: string) => { const h = Number(slot.slice(0, 2)) * 60; const dow = isoDow(date); return classRows.find((c) => c.room_id === room.id && c.weekday === dow && c.start_min < h + 60 && c.end_min > h); };
+const bookingAt = (room: Room, date: string, slot: string, list: Booking[]) => list.find((b) => b.roomId === room.id && b.date === date && isLive(b) && b.start <= slot && slot < b.end);
+const statusText: Record<string, string> = { pending: "Menunggu", confirmed: "Terkonfirmasi", checked_in: "Check-in" };
+const isPastSlot = (date: string, slot: string) => new Date(`${date}T${slot}:00`).getTime() < Date.now();
+type BookingRow = { id: string; room_id: string; user_id: string; name: string; purpose: string; booking_date: string; start_hour: number; end_hour: number; status: string; start_ts: string; confirm_deadline: string };
+const hh = (n: number) => `${String(n).padStart(2, "0")}:00`;
+const rowToBooking = (row: BookingRow, uid: string): Booking => ({ id: row.id, roomId: row.room_id, name: row.name, purpose: row.purpose, date: row.booking_date, start: hh(row.start_hour), end: hh(row.end_hour), mine: row.user_id === uid, status: row.status as BookingStatus, startTs: Date.parse(row.start_ts), confirmDeadline: Date.parse(row.confirm_deadline) });
+const toLocalISO = (d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+const today = toLocalISO(new Date());
+const hourEnd = (slot: string) => `${String(Number(slot.slice(0, 2)) + 1).padStart(2, "0")}:00`;
+// Ganti dengan nomor resmi layanan peminjaman ruangan kampus.
+const CONTACT = { label: "Layanan Peminjaman Ruangan", phone: "(021) 8910 9762", hours: "Hubungi kami untuk perubahan, pembatalan, atau bantuan booking" };
+const bookedSlotsFor = (room: Room, date: string, bookings: Booking[]) => {
+  const set = classSlotsFor(room, date);
+  bookings.filter((b) => b.roomId === room.id && b.date === date && isLive(b)).forEach((b) => timeSlots.filter((t) => t >= b.start && t < b.end).forEach((t) => set.add(t)));
+  return set;
+};
 const greeting = () => { const h = new Date().getHours(); return h < 11 ? "Selamat pagi," : h < 15 ? "Selamat siang," : h < 18 ? "Selamat sore," : "Selamat malam,"; };
+
+function LogoMark({ large }: { large?: boolean }) {
+  const [failed, setFailed] = useState(false);
+  if (failed) return <div className={`brand-mark ${large ? "large" : ""}`}><span>PU</span></div>;
+  return <img className={`brand-logo ${large ? "large" : ""}`} src="/logo-pu.png" alt="Logo President University" onError={() => setFailed(true)} />;
+}
+
+function ContactCard() {
+  return (
+    <a className="contact-card" href={`tel:${CONTACT.phone.replace(/[^+\d]/g, "")}`}>
+      <div className="contact-icon"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M22 16.9v3a2 2 0 0 1-2.2 2 19.8 19.8 0 0 1-8.6-3.1 19.5 19.5 0 0 1-6-6A19.8 19.8 0 0 1 2.1 4.2 2 2 0 0 1 4.1 2h3a2 2 0 0 1 2 1.7c.1 1 .4 1.9.7 2.8a2 2 0 0 1-.5 2.1L8.1 9.9a16 16 0 0 0 6 6l1.3-1.3a2 2 0 0 1 2.1-.4c.9.3 1.8.6 2.8.7a2 2 0 0 1 1.7 2z" /></svg></div>
+      <div><span>{CONTACT.label}</span><strong>{CONTACT.phone}</strong><small>{CONTACT.hours}</small></div>
+    </a>
+  );
+}
 
 function UniversityLogo({ light = false, large = false }: { light?: boolean; large?: boolean }) {
   return (
     <div className={`brand ${light ? "brand-light" : ""} ${large ? "brand-large" : ""}`}>
-      <div className={`brand-mark ${large ? "large" : ""}`}><span>PU</span></div>
+      <LogoMark large={large} />
       <div className="brand-copy">
         <strong>President University</strong>
         <span>{large ? "Room Booking System" : "Room Booking"}</span>
@@ -131,7 +112,8 @@ function UniversityLogo({ light = false, large = false }: { light?: boolean; lar
 
 function BottomNav({ active, navigate }: { active: Screen; navigate: (screen: Screen) => void }) {
   const items: { key: Screen; label: string; icon: string }[] = [
-    { key: "home", label: "Home", icon: "home" },
+    { key: "home", label: "Dashboard", icon: "home" },
+    { key: "schedule", label: "Jadwal", icon: "clock" },
     { key: "bookings", label: "Booking Saya", icon: "calendar" },
     { key: "notifications", label: "Notifikasi", icon: "bell" },
     { key: "profile", label: "Profil", icon: "user" },
@@ -177,25 +159,46 @@ function StatusBadge({ status }: { status: "available" | "booked" | "maintenance
 }
 
 export default function App() {
-  const [loggedIn, setLoggedIn] = useState(() => loadJSON<string>("pu-email", "") !== "");
-  const [studentEmail, setStudentEmail] = useState(() => loadJSON<string>("pu-email", ""));
+  const [loggedIn, setLoggedIn] = useState(false);
+  const [studentEmail, setStudentEmail] = useState("");
   const [screen, setScreen] = useState<Screen>("home");
   const [category, setCategory] = useState<Category>("Building B");
   const [query, setQuery] = useState("");
   const [selectedRoomId, setSelectedRoomId] = useState("B-100");
-  const [selectedSlot, setSelectedSlot] = useState<string | null>(null);
-  const [bookings, setBookings] = useState<Booking[]>(() => loadJSON<Booking[]>("pu-bookings", []));
+  const [selectedSlots, setSelectedSlots] = useState<string[]>([]);
+  const [bookings, setBookings] = useState<Booking[]>([]);
   const [cancelTarget, setCancelTarget] = useState<Booking | null>(null);
   const [toast, setToast] = useState("");
   const [date, setDate] = useState(today);
-  useEffect(() => { try { localStorage.setItem("pu-bookings", JSON.stringify(bookings)); } catch { /* storage unavailable */ } }, [bookings]);
-  useEffect(() => { try { if (loggedIn) localStorage.setItem("pu-email", JSON.stringify(studentEmail)); else localStorage.removeItem("pu-email"); } catch { /* storage unavailable */ } }, [loggedIn, studentEmail]);
+  const [userId, setUserId] = useState("");
+  const [ready, setReady] = useState(false);
+  const fetchBookings = useCallback(async (uid: string) => {
+    await supabase.rpc("expire_bookings");
+    const { data, error } = await supabase.from("bookings").select("*").gte("booking_date", today).in("status", ["pending", "confirmed", "checked_in"]);
+    if (!error && data) setBookings((data as BookingRow[]).map((row) => rowToBooking(row, uid)).filter((b) => isLive(b)));
+  }, []);
+  useEffect(() => {
+    if (!isConfigured) { setReady(true); return; }
+    const apply = (user: { id: string; email?: string } | null | undefined) => { setUserId(user?.id ?? ""); setStudentEmail(user?.email ?? ""); setLoggedIn(Boolean(user)); if (!user) setBookings([]); };
+    const guard = setTimeout(() => setReady(true), 4000);
+    supabase.auth.getSession().then(({ data }) => { apply(data.session?.user); setReady(true); }).catch(() => setReady(true)).finally(() => clearTimeout(guard));
+    const { data: sub } = supabase.auth.onAuthStateChange((_event, session) => apply(session?.user));
+    return () => sub.subscription.unsubscribe();
+  }, []);
+  useEffect(() => {
+    if (!loggedIn || !userId) return;
+    fetchBookings(userId);
+    supabase.from("class_schedule").select("room_id,weekday,start_min,end_min,course").then(({ data }) => { if (data) { classRows = data as ClassRow[]; setBookings((list) => [...list]); } });
+    const timer = setInterval(() => fetchBookings(userId), 15000);
+    const channel = viaProxy ? null : supabase.channel("bookings-live").on("postgres_changes", { event: "*", schema: "public", table: "bookings" }, () => fetchBookings(userId)).subscribe();
+    return () => { clearInterval(timer); if (channel) supabase.removeChannel(channel); };
+  }, [loggedIn, userId, fetchBookings]);
 
   const selectedRoom = rooms.find((room) => room.id === selectedRoomId) ?? rooms[0];
 
   const getStatus = (room: Room): "available" | "booked" | "maintenance" => {
     if (room.maintenance) return "maintenance";
-    if (bookedSlotsFor(room, date, bookings).size > 0) return "booked";
+    if (bookedSlotsFor(room, date, bookings).size >= timeSlots.length) return "booked";
     return "available";
   };
 
@@ -218,32 +221,51 @@ export default function App() {
 
   const openRoom = (room: Room) => {
     setSelectedRoomId(room.id);
-    setSelectedSlot(null);
+    setSelectedSlots([]);
     navigate("detail");
   };
 
-  const addBooking = (booking: Omit<Booking, "id">) => {
-    setBookings((current) => [...current, { ...booking, id: Date.now() }]);
-    setToast("Ruangan berhasil dipesan");
+  const addBooking = async (b: Omit<Booking, "id">): Promise<string | null> => {
+    const { error } = await supabase.from("bookings").insert({ room_id: b.roomId, name: b.name, purpose: b.purpose, booking_date: b.date, start_hour: Number(b.start.slice(0, 2)), end_hour: Number(b.end.slice(0, 2)) });
+    await fetchBookings(userId);
+    if (error) return /kuliah/i.test(error.message) ? "Ruangan dipakai jadwal kuliah pada jam tersebut." : /lewat/i.test(error.message) ? "Jam tersebut sudah lewat." : error.code === "23P01" ? "Jam ini baru saja dipesan pengguna lain. Kembali dan pilih jam lain." : "Booking gagal disimpan. Coba lagi.";
+    setToast("Booking dibuat. Konfirmasi dalam 10 menit agar tidak dibatalkan otomatis.");
     setScreen("bookings");
+    return null;
   };
 
-  const cancelBooking = () => {
+  const cancelBooking = async () => {
     if (!cancelTarget) return;
-    setBookings((current) => current.filter((booking) => booking.id !== cancelTarget.id));
+    const { error } = await supabase.from("bookings").delete().eq("id", cancelTarget.id);
     setCancelTarget(null);
-    setToast("Booking dibatalkan. Ruangan kembali tersedia.");
+    await fetchBookings(userId);
+    setToast(error ? "Gagal membatalkan booking." : "Booking dibatalkan. Ruangan kembali tersedia.");
+  };
+
+  const bookingAction = async (fn: "confirm_booking" | "check_in_booking", b: Booking) => {
+    const { error } = await supabase.rpc(fn, { b: b.id });
+    await fetchBookings(userId);
+    setToast(error ? error.message : fn === "confirm_booking" ? "Booking dikonfirmasi. Lakukan check-in saat waktunya tiba." : "Check-in berhasil. Selamat menggunakan ruangan.");
+  };
+
+  const authenticate = async (mode: "login" | "signup", email: string, password: string): Promise<string | null> => {
+    const { data, error } = mode === "signup" ? await supabase.auth.signUp({ email, password }) : await supabase.auth.signInWithPassword({ email, password });
+    if (error) return error.message.includes("Invalid login") ? "Email atau password salah." : error.message.includes("already") ? "Email sudah terdaftar. Silakan masuk." : error.message.includes("Database error") ? "Gunakan email mahasiswa @student.president.ac.id." : error.message;
+    if (mode === "signup" && !data.session) return "Akun dibuat. Cek email untuk konfirmasi, lalu masuk.";
+    return null;
   };
 
   const stats = useMemo(() => {
     const active = rooms.filter((room) => !room.maintenance);
     const used = active.reduce((n, room) => n + bookedSlotsFor(room, date, bookings).size, 0);
-    return { total: rooms.length, free: active.filter((room) => bookedSlotsFor(room, date, bookings).size === 0).length, mine: bookings.length, usage: Math.round((used / (active.length * timeSlots.length)) * 100) };
+    return { total: rooms.length, free: active.filter((room) => bookedSlotsFor(room, date, bookings).size < timeSlots.length).length, mine: bookings.filter((b) => b.mine).length, usage: Math.round((used / (active.length * timeSlots.length)) * 100) };
   }, [date, bookings]);
 
   const studentName = studentEmail.split("@")[0] || "Mahasiswa";
 
-  if (!loggedIn) return <LoginScreen onLogin={(email) => { setStudentEmail(email); setLoggedIn(true); }} />;
+  if (!isConfigured) return <main className="login-screen"><section className="login-panel"><h1>Konfigurasi belum lengkap</h1><p>Buat file .env berisi VITE_SUPABASE_URL dan VITE_SUPABASE_ANON_KEY (lihat SETUP.md), lalu jalankan ulang npm run dev.</p></section></main>;
+  if (!ready) return null;
+  if (!loggedIn) return <LoginScreen onAuth={authenticate} />;
 
   return (
     <main className="app-shell">
@@ -257,10 +279,11 @@ export default function App() {
             roomGroups={roomGroups}
             getStatus={getStatus}
             openRoom={openRoom}
-            bookingCount={bookings.length}
+            bookingCount={bookings.filter((b) => b.mine).length}
             stats={stats}
             date={date}
             setDate={setDate}
+            upcoming={bookings.filter((b) => b.mine && isLive(b)).sort((a, b) => (a.startTs ?? 0) - (b.startTs ?? 0)).slice(0, 4)}
             onBookings={() => navigate("bookings")}
             onProfile={() => navigate("profile")}
             studentName={studentName}
@@ -270,8 +293,8 @@ export default function App() {
           <DetailScreen
             room={selectedRoom}
             status={getStatus(selectedRoom)}
-            selectedSlot={selectedSlot}
-            setSelectedSlot={setSelectedSlot}
+            selectedSlots={selectedSlots}
+            setSelectedSlots={setSelectedSlots}
             bookings={bookings}
             date={date}
             back={() => navigate("home")}
@@ -279,13 +302,14 @@ export default function App() {
           />
         )}
         {screen === "form" && (
-          <BookingForm room={selectedRoom} selectedSlot={selectedSlot} bookings={bookings} initialDate={date} defaultName={studentName} onCancel={() => navigate("detail")} onConfirm={addBooking} />
+          <BookingForm room={selectedRoom} selectedSlots={selectedSlots} bookings={bookings} date={date} defaultName={studentName} onCancel={() => navigate("detail")} onConfirm={addBooking} />
         )}
         {screen === "bookings" && (
-          <BookingsScreen bookings={bookings} onCancel={setCancelTarget} onBrowse={() => navigate("home")} toast={toast} />
+          <BookingsScreen bookings={bookings.filter((b) => b.mine)} onCancel={setCancelTarget} onAction={bookingAction} onBrowse={() => navigate("home")} toast={toast} />
         )}
+        {screen === "schedule" && <ScheduleScreen bookings={bookings} back={() => navigate("home")} />}
         {screen === "notifications" && <NotificationsScreen />}
-        {screen === "profile" && <ProfileScreen studentEmail={studentEmail} studentName={studentName} onLogout={() => { setLoggedIn(false); setStudentEmail(""); setScreen("home"); }} />}
+        {screen === "profile" && <ProfileScreen studentEmail={studentEmail} studentName={studentName} onLogout={() => { supabase.auth.signOut(); setScreen("home"); }} />}
       </div>
       {screen !== "form" && <BottomNav active={screen} navigate={navigate} />}
       {cancelTarget && (
@@ -305,57 +329,55 @@ export default function App() {
   );
 }
 
-function LoginScreen({ onLogin }: { onLogin: (email: string) => void }) {
+function LoginScreen({ onAuth }: { onAuth: (mode: "login" | "signup", email: string, password: string) => Promise<string | null> }) {
+  const [mode, setMode] = useState<"login" | "signup">("login");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [error, setError] = useState("");
-  const submit = (event: FormEvent) => {
+  const [busy, setBusy] = useState(false);
+  const submit = async (event: FormEvent) => {
     event.preventDefault();
     const normalizedEmail = email.trim().toLowerCase();
-    if (!normalizedEmail.endsWith("@student.president.ac.id")) {
-      setError("Gunakan email mahasiswa Presiden University");
-      return;
-    }
-    if (password.length < 8) {
-      setError("Password minimal 8 karakter.");
-      return;
-    }
-    setError("");
-    onLogin(normalizedEmail);
+    if (!normalizedEmail.endsWith("@student.president.ac.id")) { setError("Gunakan email mahasiswa President University"); return; }
+    if (password.length < 8) { setError("Password minimal 8 karakter."); return; }
+    setBusy(true);
+    const failure = await onAuth(mode, normalizedEmail, password);
+    setBusy(false);
+    setError(failure ?? "");
   };
   return (
     <main className="login-screen">
-      <div className="login-brand"><UniversityLogo light large /></div>
+      <div className="login-brand"><UniversityLogo light large /><p>Inspiring a Better Future</p></div>
       <section className="login-panel">
         <span className="eyebrow">Student Access</span>
-        <h1>Presiden University<br />Room Booking</h1>
+        <h1>Welcome to<br />President University<br />Room Booking System</h1>
         <p>Masuk untuk melihat ketersediaan dan memesan ruangan kampus secara real-time.</p>
         <form className="login-form" onSubmit={submit}>
           <label>Email Mahasiswa
             <input type="email" autoComplete="email" value={email} onChange={(event) => { setEmail(event.target.value); setError(""); }} placeholder="nama@student.president.ac.id" />
           </label>
           <label>Password
-            <input type="password" autoComplete="current-password" value={password} onChange={(event) => setPassword(event.target.value)} placeholder="Masukkan password" />
+            <input type="password" autoComplete={mode === "login" ? "current-password" : "new-password"} value={password} onChange={(event) => setPassword(event.target.value)} placeholder="Minimal 8 karakter" />
           </label>
           {error && <div className="form-error"><Icon name="info" size={17} />{error}</div>}
-          <button className="forgot-link" type="button" onClick={() => setError("Silakan hubungi Student Affairs untuk mengatur ulang password.")}>Lupa Password?</button>
-          <button className="button button-primary button-large" type="submit" disabled={!email.trim() || !password}>Masuk <Icon name="chevron" /></button>
+          <button className="button button-primary button-large" type="submit" disabled={!email.trim() || !password || busy}>{busy ? "Memproses..." : mode === "login" ? "Masuk" : "Buat Akun"} <Icon name="chevron" /></button>
+          <button className="link-button" type="button" onClick={() => { setMode(mode === "login" ? "signup" : "login"); setError(""); }}>{mode === "login" ? "Belum punya akun? Daftar" : "Sudah punya akun? Masuk"}</button>
         </form>
-        <small>Login menggunakan akun mahasiswa Presiden University</small>
+        <small>Login menggunakan akun mahasiswa President University</small>
       </section>
     </main>
   );
 }
 
 function HomeScreen({
-  category, setCategory, query, setQuery, roomGroups, getStatus, openRoom, bookingCount, onBookings, onProfile, studentName, stats, date, setDate,
+  category, setCategory, query, setQuery, roomGroups, getStatus, openRoom, bookingCount, onBookings, onProfile, studentName, stats, date, setDate, upcoming,
 }: {
   category: Category; setCategory: (category: Category) => void; query: string; setQuery: (query: string) => void;
   roomGroups: Record<string, Room[]>; getStatus: (room: Room) => "available" | "booked" | "maintenance";
   openRoom: (room: Room) => void; bookingCount: number; onBookings: () => void; onProfile: () => void; studentName: string;
-  stats: { total: number; free: number; mine: number; usage: number }; date: string; setDate: (date: string) => void;
+  stats: { total: number; free: number; mine: number; usage: number }; date: string; setDate: (date: string) => void; upcoming: Booking[];
 }) {
-  const categories: Category[] = ["Building B", "Building A", "Theater", "Auditorium"];
+  const categories: Category[] = ["Building B", "Building A"];
   return (
     <>
       <AppHeader onProfile={onProfile} studentName={studentName} />
@@ -367,12 +389,26 @@ function HomeScreen({
       </section>
       <section className="stats" aria-label="Ringkasan ketersediaan">
         <div><span>Total ruangan</span><strong>{stats.total}</strong></div>
-        <div><span>Kosong sepanjang hari</span><strong>{stats.free}</strong></div>
+        <div><span>Ruangan masih tersedia</span><strong>{stats.free}</strong></div>
         <div><span>Tingkat penggunaan</span><strong>{stats.usage}%</strong></div>
         <div><span>Booking saya</span><strong>{stats.mine}</strong></div>
         <label className="date-picker">Tanggal<input type="date" min={today} value={date} onChange={(event) => event.target.value && setDate(event.target.value)} /></label>
       </section>
+      <section className="dash-grid">
+        <div className="dash-card">
+          <h3>Ketersediaan Ruangan</h3>
+          <div className="donut-wrap">
+            <div className="donut" style={{ ["--p" as string]: `${Math.round((stats.free / Math.max(1, stats.total)) * 100)}%` }}><strong>{Math.round((stats.free / Math.max(1, stats.total)) * 100)}%</strong><span>Tersedia</span></div>
+            <ul className="donut-legend"><li><i className="available-dot" />Tersedia<b>{stats.free}</b></li><li><i className="busy-dot" />Penuh<b>{stats.total - stats.free}</b></li></ul>
+          </div>
+        </div>
+        <div className="dash-card">
+          <div className="dash-head"><h3>Booking Mendatang</h3><button onClick={onBookings}>Lihat semua</button></div>
+          {upcoming.length ? upcoming.map((b) => <div className="up-row" key={b.id}><span>{b.start}–{b.end}</span><div><strong>{rooms.find((room) => room.id === b.roomId)?.name ?? b.roomId}</strong><small>{new Date(`${b.date}T00:00:00`).toLocaleDateString("id-ID", { weekday: "short", day: "numeric", month: "short" })}</small></div><em className={`pill ${b.status}`}>{statusText[b.status ?? ""] ?? ""}</em></div>) : <p className="empty">Belum ada booking aktif.</p>}
+        </div>
+      </section>
       <section className="content-section">
+        <ContactCard />
         <div className="section-heading"><div><span>Lokasi</span><h2>Pilih ruangan</h2></div><div className="live-indicator"><i /> Live</div></div>
         <div className="tabs" role="tablist">
           {categories.map((item) => <button role="tab" aria-selected={category === item} className={category === item ? "tab active" : "tab"} key={item} onClick={() => { setCategory(item); setQuery(""); }}>{categoryLabels[item]}</button>)}
@@ -386,7 +422,7 @@ function HomeScreen({
                 return (
                   <button className="room-card" onClick={() => openRoom(room)} key={room.id}>
                     <div className={`room-icon room-icon-${status}`}><Icon name="building" size={19} /></div>
-                    <div className="room-info"><strong>{room.name}</strong><span><Icon name="people" size={14} /> {room.capacity} orang</span></div>
+                    <div className="room-info"><strong>{room.name}</strong><span><Icon name="people" size={14} /> {room.capacity ? `${room.capacity} orang` : "Belum terdata"}</span></div>
                     <StatusBadge status={status} />
                   </button>
                 );
@@ -399,13 +435,20 @@ function HomeScreen({
   );
 }
 
-function DetailScreen({ room, status, selectedSlot, setSelectedSlot, bookings, date, back, book }: {
-  room: Room; status: "available" | "booked" | "maintenance"; selectedSlot: string | null;
-  setSelectedSlot: (slot: string) => void; bookings: Booking[]; date: string; back: () => void; book: () => void;
+function DetailScreen({ room, status, selectedSlots, setSelectedSlots, bookings, date, back, book }: {
+  room: Room; status: "available" | "booked" | "maintenance"; selectedSlots: string[];
+  setSelectedSlots: (slots: string[]) => void; bookings: Booking[]; date: string; back: () => void; book: () => void;
 }) {
   const bookedSlots = bookedSlotsFor(room, date, bookings);
-  const availableSlots = room.maintenance ? [] : timeSlots.filter((slot) => !bookedSlots.has(slot));
-  const selectedSlotIsAvailable = selectedSlot !== null && availableSlots.includes(selectedSlot);
+  const first = selectedSlots[0];
+  const last = selectedSlots[selectedSlots.length - 1];
+  const toggle = (slot: string) => {
+    if (selectedSlots.length === 1 && first === slot) setSelectedSlots([]);
+    else if (selectedSlots.length && slot === hourEnd(last)) setSelectedSlots([...selectedSlots, slot]);
+    else if (selectedSlots.length && hourEnd(slot) === first) setSelectedSlots([slot, ...selectedSlots]);
+    else setSelectedSlots([slot]);
+  };
+  const freeCount = room.maintenance ? 0 : timeSlots.filter((slot) => !bookedSlots.has(slot) && !isPastSlot(date, slot)).length;
   return (
     <>
       <AppHeader title="Detail Ruangan" subtitle={room.name} back={back} />
@@ -415,53 +458,58 @@ function DetailScreen({ room, status, selectedSlot, setSelectedSlot, bookings, d
       </section>
       <section className="detail-content">
         <div className="capacity-row">
-          <div className="info-chip"><Icon name="people" /><p><span>Kapasitas</span><strong>{room.capacity} orang</strong></p></div>
-          <div className="info-chip"><Icon name="clock" /><p><span>Jam buka</span><strong>08.00–19.00</strong></p></div>
+          <div className="info-chip"><Icon name="people" /><p><span>Kapasitas</span><strong>{room.capacity ? `${room.capacity} orang` : "Belum terdata"}</strong></p></div>
+          <div className="info-chip"><Icon name="clock" /><p><span>Jam buka</span><strong>07.00–21.00</strong></p></div>
         </div>
         <div className="detail-section"><div className="section-heading compact"><div><span>Fasilitas</span><h2>Yang tersedia</h2></div></div><div className="facility-list">{room.facilities.map((facility) => <span key={facility}><Icon name={facility === "Wi-Fi" ? "wifi" : "check"} size={15} />{facility}</span>)}</div></div>
         <div className="detail-section">
           <div className="section-heading compact"><div><span>{new Date(`${date}T00:00:00`).toLocaleDateString("id-ID", { weekday: "long", day: "numeric", month: "long" })}</span><h2>Pilih waktu tersedia</h2></div><div className="legend"><i className="available-dot" />Real-time</div></div>
           <div className="slot-grid">
-            {availableSlots.map((slot) => {
-              const end = `${String(Number(slot.slice(0, 2)) + 1).padStart(2, "0")}:00`;
-              return <button id={`slot-${room.id}-${slot.replace(":", "")}`} key={`${room.id}-${date}-${slot}`} aria-pressed={selectedSlot === slot} className={`slot ${selectedSlot === slot ? "selected" : ""}`} onClick={() => setSelectedSlot(slot)}><span>{slot}</span><small>– {end}</small></button>;
+            {timeSlots.map((slot) => {
+              const inClass = classSlotsFor(room, date).has(slot);
+              const taken = room.maintenance || bookedSlots.has(slot) || isPastSlot(date, slot);
+              const chosen = selectedSlots.includes(slot);
+              return <button id={`slot-${room.id}-${slot.replace(":", "")}`} key={`${room.id}-${date}-${slot}`} aria-pressed={chosen} disabled={taken} className={`slot ${taken ? "booked" : ""} ${chosen ? "selected" : ""}`} onClick={() => toggle(slot)}><span>{slot}</span><small>{inClass ? "Kuliah" : `– ${hourEnd(slot)}`}</small></button>;
             })}
           </div>
-          {availableSlots.length
-            ? <p className="slot-help"><Icon name="info" size={16} /> Hanya waktu yang masih tersedia yang ditampilkan.</p>
-            : <div className="no-slots"><Icon name="calendar" /><div><strong>Tidak ada slot tersedia</strong><span>Coba pilih ruangan lain.</span></div></div>}
+          {freeCount
+            ? <p className="slot-help"><Icon name="info" size={16} /> Pilih jam mulai, lalu ketuk jam berikutnya untuk menambah durasi. Slot merah sudah terisi atau dipakai kuliah.</p>
+            : <div className="no-slots"><Icon name="calendar" /><div><strong>Tidak ada slot tersedia</strong><span>Coba pilih tanggal atau ruangan lain.</span></div></div>}
         </div>
+        <ContactCard />
       </section>
       <div className="sticky-action">
-        <div><span>Waktu dipilih</span><strong>{selectedSlotIsAvailable ? `${selectedSlot}–${String(Number(selectedSlot.slice(0, 2)) + 1).padStart(2, "0")}:00` : "Belum dipilih"}</strong></div>
-        <button className="button button-primary" disabled={!selectedSlotIsAvailable} onClick={book}>Book Now</button>
+        <div><span>Waktu dipilih</span><strong>{selectedSlots.length ? `${first}–${hourEnd(last)} · ${selectedSlots.length} jam` : "Belum dipilih"}</strong></div>
+        <button className="button button-primary" disabled={!selectedSlots.length} onClick={book}>Book Now</button>
       </div>
     </>
   );
 }
 
-function BookingForm({ room, selectedSlot, bookings, initialDate, defaultName, onCancel, onConfirm }: {
-  room: Room; selectedSlot: string | null; bookings: Booking[]; initialDate: string; defaultName: string; onCancel: () => void; onConfirm: (booking: Omit<Booking, "id">) => void;
+function BookingForm({ room, selectedSlots, bookings, date, defaultName, onCancel, onConfirm }: {
+  room: Room; selectedSlots: string[]; bookings: Booking[]; date: string; defaultName: string; onCancel: () => void; onConfirm: (booking: Omit<Booking, "id">) => Promise<string | null>;
 }) {
-  const startHour = selectedSlot ? Number(selectedSlot.slice(0, 2)) : 8;
+  const [busy, setBusy] = useState(false);
+  const start = selectedSlots[0] ?? "";
+  const end = selectedSlots.length ? hourEnd(selectedSlots[selectedSlots.length - 1]) : "";
   const [name, setName] = useState(defaultName);
   const [purpose, setPurpose] = useState("");
-  const [date, setDate] = useState(initialDate);
-  const [start, setStart] = useState(selectedSlot ?? "08:00");
-  const [end, setEnd] = useState(`${String(startHour + 1).padStart(2, "0")}:00`);
   const [error, setError] = useState("");
-  const submit = (event: FormEvent) => {
+  const submit = async (event: FormEvent) => {
     event.preventDefault();
-    if (!name.trim() || !purpose.trim() || !date || start >= end) {
-      setError(start >= end ? "Jam selesai harus setelah jam mulai." : "Lengkapi semua informasi booking.");
+    if (!name.trim() || !purpose.trim() || !start) {
+      setError("Lengkapi nama pemesan dan keperluan.");
       return;
     }
     const taken = bookedSlotsFor(room, date, bookings);
-    if (room.maintenance || timeSlots.filter((t) => t >= start && t < end).some((t) => taken.has(t))) {
-      setError("Jam yang dipilih bentrok dengan booking lain. Pilih jam yang masih kosong.");
+    if (room.maintenance || selectedSlots.some((t) => taken.has(t))) {
+      setError("Jam ini sudah tidak tersedia. Kembali dan pilih jam lain.");
       return;
     }
-    onConfirm({ roomId: room.id, name, purpose, date, start, end });
+    setBusy(true);
+    const failure = await onConfirm({ roomId: room.id, name, purpose, date, start, end });
+    setBusy(false);
+    if (failure) setError(failure);
   };
   return (
     <>
@@ -472,21 +520,34 @@ function BookingForm({ room, selectedSlot, bookings, initialDate, defaultName, o
           <label>Nama pemesan<input value={name} onChange={(event) => setName(event.target.value)} placeholder="Masukkan nama lengkap" /></label>
           <label>Keperluan<textarea value={purpose} onChange={(event) => setPurpose(event.target.value)} placeholder="Contoh: Diskusi kelompok mata kuliah..." rows={3} /></label>
         </div>
-        <div className="form-section"><div className="form-section-title"><span>02</span><div><strong>Jadwal booking</strong><p>Tentukan tanggal dan durasi</p></div></div>
-          <label>Tanggal<input type="date" min={today} value={date} onChange={(event) => setDate(event.target.value)} /></label>
-          <div className="form-row">
-            <label>Jam mulai<select value={start} onChange={(event) => setStart(event.target.value)}>{timeSlots.map((time) => <option key={time}>{time}</option>)}</select></label>
-            <label>Jam selesai<select value={end} onChange={(event) => setEnd(event.target.value)}>{[...timeSlots.slice(1), "20:00"].map((time) => <option key={time}>{time}</option>)}</select></label>
+        <div className="form-section"><div className="form-section-title"><span>02</span><div><strong>Jadwal terpilih</strong><p>Sesuai pilihan Anda di halaman sebelumnya</p></div></div>
+          <div className="schedule-summary">
+            <div><span>Tanggal</span><strong>{new Date(`${date}T00:00:00`).toLocaleDateString("id-ID", { weekday: "long", day: "numeric", month: "long", year: "numeric" })}</strong></div>
+            <div><span>Waktu</span><strong>{start}–{end} · {selectedSlots.length} jam</strong></div>
           </div>
+          <button type="button" className="link-button" onClick={onCancel}>Ubah jadwal</button>
         </div>
         {error && <div className="form-error"><Icon name="info" size={17} />{error}</div>}
-        <div className="form-actions"><button type="button" className="button button-secondary" onClick={onCancel}>Batal</button><button className="button button-primary" type="submit">Confirm Booking <Icon name="check" /></button></div>
+        <div className="form-actions"><button type="button" className="button button-secondary" onClick={onCancel}>Batal</button><button className="button button-primary" type="submit" disabled={busy}>Confirm Booking <Icon name="check" /></button></div>
       </form>
     </>
   );
 }
 
-function BookingsScreen({ bookings, onCancel, onBrowse, toast }: { bookings: Booking[]; onCancel: (booking: Booking) => void; onBrowse: () => void; toast: string }) {
+function BookingsScreen({ bookings, onCancel, onAction, onBrowse, toast }: { bookings: Booking[]; onCancel: (booking: Booking) => void; onAction: (fn: "confirm_booking" | "check_in_booking", booking: Booking) => void; onBrowse: () => void; toast: string }) {
+  const [now, setNow] = useState(Date.now());
+  useEffect(() => { const t = setInterval(() => setNow(Date.now()), 1000); return () => clearInterval(t); }, []);
+  const mmss = (ms: number) => `${Math.floor(ms / 60000)}:${String(Math.floor((ms % 60000) / 1000)).padStart(2, "0")}`;
+  const statusBox = (b: Booking) => {
+    const start = b.startTs ?? 0;
+    if (b.status === "pending") return <div className="action-box warn"><span>Konfirmasi dalam {mmss(Math.max(0, (b.confirmDeadline ?? 0) - now))} atau booking dibatalkan otomatis</span><button className="button button-primary" onClick={() => onAction("confirm_booking", b)}>Konfirmasi</button></div>;
+    if (b.status === "confirmed") {
+      return now >= start - CHECKIN_BEFORE
+        ? <div className="action-box warn"><span>Check-in sebelum {mmss(Math.max(0, start + CHECKIN_GRACE - now))} atau ruangan dilepas</span><button className="button button-primary" onClick={() => onAction("check_in_booking", b)}>Check-in</button></div>
+        : <div className="action-box"><span>Terkonfirmasi. Check-in dibuka 1 menit sebelum {b.start}.</span></div>;
+    }
+    return <div className="action-box ok"><span>Sudah check-in</span></div>;
+  };
   return (
     <>
       <AppHeader />
@@ -497,8 +558,50 @@ function BookingsScreen({ bookings, onCancel, onBrowse, toast }: { bookings: Boo
           <article className="booking-card" key={booking.id}>
             <div className="booking-date"><strong>{new Date(`${booking.date}T00:00:00`).getDate()}</strong><span>{new Date(`${booking.date}T00:00:00`).toLocaleDateString("id-ID", { month: "short" })}</span></div>
             <div className="booking-main"><div><StatusBadge status="booked" /><span className="booking-code">#{String(booking.id).slice(-5)}</span></div><h2>{booking.roomId}</h2><p>{booking.purpose}</p><div className="booking-meta"><span><Icon name="clock" size={15} />{booking.start}–{booking.end}</span><span><Icon name="building" size={15} />{rooms.find((room) => room.id === booking.roomId)?.floor}</span></div><button className="cancel-link" onClick={() => onCancel(booking)}>Cancel Booking</button></div>
+          {statusBox(booking)}
           </article>
         ))}</div> : <div className="empty-state spacious"><div><Icon name="empty" size={30} /></div><strong>Belum ada booking</strong><p>Ruangan yang kamu pesan akan muncul di sini.</p><button className="button button-primary" onClick={onBrowse}>Cari Ruangan</button></div>}
+      </section>
+    </>
+  );
+}
+
+function ScheduleScreen({ bookings, back }: { bookings: Booking[]; back: () => void }) {
+  const [roomId, setRoomId] = useState(rooms[0].id);
+  const [offset, setOffset] = useState(0);
+  const room = rooms.find((item) => item.id === roomId) ?? rooms[0];
+  const monday = new Date();
+  monday.setHours(0, 0, 0, 0);
+  monday.setDate(monday.getDate() - ((monday.getDay() + 6) % 7) + offset * 7);
+  const days = Array.from({ length: 7 }, (_, i) => { const d = new Date(monday); d.setDate(monday.getDate() + i); return d; });
+  return (
+    <>
+      <AppHeader title="Jadwal Ruangan" subtitle="Kuliah dan booking per minggu" back={back} />
+      <section className="schedule">
+        <div className="schedule-bar">
+          <select aria-label="Pilih ruangan" value={roomId} onChange={(event) => setRoomId(event.target.value)}>{rooms.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</select>
+          <div><button onClick={() => setOffset(offset - 1)} aria-label="Minggu sebelumnya">‹</button><button onClick={() => setOffset(0)}>Minggu ini</button><button onClick={() => setOffset(offset + 1)} aria-label="Minggu berikutnya">›</button></div>
+        </div>
+        <div className="schedule-scroll">
+          <div className="week-grid">
+            <div className="wk-head" />
+            {days.map((d) => <div className="wk-head" key={d.toISOString()}>{d.toLocaleDateString("id-ID", { weekday: "short", day: "numeric", month: "short" })}</div>)}
+            {timeSlots.map((slot, idx) => (
+              <Fragment key={slot}>
+                <div className="wk-time">{slot}</div>
+                {days.map((d) => {
+                  const ds = toLocalISO(d);
+                  const cls = classAt(room, ds, slot);
+                  const bk = bookingAt(room, ds, slot, bookings);
+                  const prev = timeSlots[idx - 1];
+                  const label = cls ? (prev && classAt(room, ds, prev)?.course === cls.course ? "" : cls.course) : bk ? (bk.start === slot ? bk.name : "") : "";
+                  return <div key={ds} className={`wk-cell ${cls ? "is-class" : bk ? "is-book" : ""}`}>{label}</div>;
+                })}
+              </Fragment>
+            ))}
+          </div>
+        </div>
+        <p className="legend-row"><i className="class-dot" />Kuliah<i className="book-dot" />Dipinjam</p>
       </section>
     </>
   );

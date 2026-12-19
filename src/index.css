@@ -279,3 +279,86 @@ textarea { resize: vertical; }
   .sticky-action { left: 248px; bottom: 0; transform: none; width: calc(100% - 248px); }
   .login-screen { width: min(100%, 460px); min-height: 0; margin: 8vh auto; border-radius: 20px; overflow: hidden; }
 }
+
+/* ===== v3: logo, kontak, jadwal ===== */
+.brand-logo { height: 44px; width: auto; background: #fff; border-radius: 10px; padding: 4px 6px; object-fit: contain; }
+.brand-logo.large { height: 72px; padding: 6px 10px; }
+.contact-card { display: flex; align-items: center; gap: 14px; margin: 0 0 16px; padding: 14px 16px; background: var(--navy-900); color: #fff; border-radius: 14px; text-decoration: none; }
+.contact-card:hover { background: var(--navy-800); }
+.contact-icon { width: 40px; height: 40px; border-radius: 50%; background: var(--gold-500); color: var(--navy-950); display: grid; place-items: center; flex: none; }
+.contact-card div:last-child { display: flex; flex-direction: column; gap: 2px; }
+.contact-card span { font-size: 11px; opacity: .75; }
+.contact-card strong { font-family: 'Plus Jakarta Sans', sans-serif; font-size: 17px; }
+.contact-card small { font-size: 10px; opacity: .6; }
+.detail-content .contact-card { margin: 18px 0 0; }
+.slot:disabled { cursor: not-allowed; }
+.schedule-summary { display: grid; gap: 10px; background: var(--canvas); border: 1px solid var(--line); border-radius: 12px; padding: 14px; }
+.schedule-summary div { display: flex; justify-content: space-between; gap: 12px; font-size: 12px; }
+.schedule-summary span { color: var(--muted); }
+.link-button { background: none; border: 0; color: var(--navy-800); font-weight: 700; font-size: 12px; padding: 10px 0 0; cursor: pointer; text-decoration: underline; }
+
+/* ===== v4: konfirmasi & check-in ===== */
+.action-box { grid-column: 1 / -1; display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 10px; padding: 10px 12px; border-radius: 10px; background: var(--canvas); border: 1px solid var(--line); font-size: 12px; }
+.action-box.warn { background: #fff7e0; border-color: #f0d58a; }
+.action-box.ok { background: #e8f6ee; border-color: #b9e1c8; }
+.action-box .button { padding: 8px 14px; font-size: 12px; white-space: nowrap; }
+
+/* ===== v6: tampilan dashboard baru ===== */
+:root { --navy-900: #102B50; --navy-800: #1a3d70; --navy-700: #2459A6; --royal: #2459A6; --canvas: #F4F7FC; --blue-50: #e9f0fb; }
+.bottom-nav { grid-template-columns: repeat(5, 1fr); }
+.nav-item { font-size: 9px; }
+.dash-grid { display: grid; gap: 12px; padding: 0 16px; margin-top: 12px; }
+.dash-card { background: #fff; border: 1px solid var(--line); border-radius: 16px; padding: 16px; box-shadow: var(--shadow-sm); }
+.dash-card h3 { font-size: 15px; margin-bottom: 12px; }
+.dash-head { display: flex; justify-content: space-between; align-items: center; }
+.dash-head button { background: none; border: 0; color: var(--royal); font-weight: 700; font-size: 12px; cursor: pointer; }
+.donut-wrap { display: flex; align-items: center; gap: 20px; }
+.donut { --p: 0%; width: 120px; height: 120px; border-radius: 50%; background: conic-gradient(var(--green) var(--p), #dfe6f1 0); display: grid; place-content: center; text-align: center; position: relative; flex: none; }
+.donut::before { content: ""; position: absolute; inset: 14px; background: #fff; border-radius: 50%; }
+.donut > * { position: relative; }
+.donut strong { font-size: 24px; }
+.donut span { font-size: 11px; color: var(--muted); }
+.donut-legend { list-style: none; display: grid; gap: 10px; font-size: 13px; padding: 0; }
+.donut-legend b { margin-left: 12px; }
+.busy-dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; background: #f0a020; margin-right: 8px; }
+.up-row { display: flex; align-items: center; gap: 12px; padding: 10px 0; border-top: 1px solid var(--line); font-size: 12px; }
+.up-row > span { width: 96px; font-weight: 600; }
+.up-row > div { flex: 1; display: flex; flex-direction: column; min-width: 0; }
+.up-row small { color: var(--muted); }
+.pill { font-style: normal; font-size: 11px; font-weight: 700; padding: 4px 10px; border-radius: 999px; background: #fff3d6; color: #9a6a00; white-space: nowrap; }
+.pill.confirmed { background: #e8f7f0; color: #127a4e; }
+.pill.checked_in { background: #e9f0fb; color: #2459A6; }
+.empty { color: var(--muted); font-size: 12px; }
+.schedule { padding: 16px; }
+.schedule-bar { display: flex; gap: 10px; justify-content: space-between; flex-wrap: wrap; margin-bottom: 12px; }
+.schedule-bar select, .schedule-bar button { border: 1px solid var(--line); background: #fff; border-radius: 10px; padding: 8px 12px; font: inherit; cursor: pointer; }
+.schedule-bar div { display: flex; gap: 6px; }
+.schedule-scroll { overflow-x: auto; }
+.week-grid { display: grid; grid-template-columns: 52px repeat(7, minmax(92px, 1fr)); min-width: 760px; background: #fff; border: 1px solid var(--line); border-radius: 14px; overflow: hidden; font-size: 11px; }
+.wk-head, .wk-time, .wk-cell { border-bottom: 1px solid var(--line); border-right: 1px solid var(--line); padding: 6px; min-height: 34px; }
+.wk-head { font-weight: 700; text-align: center; background: #f8faff; }
+.wk-time { color: var(--muted); }
+.wk-cell.is-class { background: #dbe7fb; color: #1f3c88; font-weight: 600; }
+.wk-cell.is-book { background: #d8f0e4; color: #0f6b44; font-weight: 600; }
+.class-dot, .book-dot { display: inline-block; width: 10px; height: 10px; border-radius: 3px; margin: 0 6px 0 14px; }
+.class-dot { background: #dbe7fb; }
+.book-dot { background: #d8f0e4; }
+.legend-row { font-size: 12px; color: var(--muted); margin-top: 10px; }
+.login-brand { background: linear-gradient(180deg, rgba(16,43,80,.55), rgba(16,43,80,.92)), url(/gedung-pu.jpg) center/cover, linear-gradient(160deg, #071a36, #1a3d70); }
+.login-brand p { position: absolute; bottom: 22px; left: 0; right: 0; text-align: center; font-size: 12px; color: rgba(255,255,255,.85); }
+@media (min-width: 1024px) {
+  .bottom-nav { background: #102B50; border-right: 0; }
+  .bottom-nav::before { color: #fff; }
+  .nav-item { color: rgba(255,255,255,.72); border-radius: 10px; }
+  .nav-item:hover { background: rgba(255,255,255,.08); }
+  .nav-item.active { background: var(--royal); color: #fff; }
+  .nav-item.active::before { display: none; }
+  .dash-grid { grid-template-columns: 1fr 1.4fr; }
+  .home-header { display: none; }
+  .home-intro { border-radius: 16px; margin: 20px 16px 0; padding: 24px; background: linear-gradient(90deg, #102B50 55%, rgba(16,43,80,.5)), url(/gedung-pu.jpg) right/cover, #102B50; }
+  .login-screen { display: grid; grid-template-columns: 1.1fr 1fr; width: min(100%, 1100px); min-height: 620px; margin: 6vh auto; border-radius: 20px; overflow: hidden; }
+  .login-brand { height: auto; }
+  .login-panel { border-radius: 0; min-height: 0; padding: 56px 48px; box-shadow: none; }
+  .login-panel h1 { font-size: 32px; }
+  .login-panel > p { font-size: 14px; max-width: none; }
+}
